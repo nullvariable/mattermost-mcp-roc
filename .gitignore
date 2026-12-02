@@ -1,0 +1,10 @@
+# Roc build output (binary is named after the app)
+mattermost-mcp-roc
+app
+build/
+*.o
+*.wasm
+
+# editor / OS noise
+.DS_Store
+*.swp
