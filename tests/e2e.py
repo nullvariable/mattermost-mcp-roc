@@ -300,9 +300,15 @@ def wait_until(pred, timeout=5.0, step=0.05):
 
 BINARY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./mattermost-mcp-roc")
 results = []
+SCENARIOS = []
 
 
 def scenario(fn):
+    SCENARIOS.append(fn)
+    return fn
+
+
+def run_scenario(fn):
     channel = "ch" + uuid.uuid4().hex[:10]
     mm = FakeMM(channel)
     state = tempfile.mkdtemp(prefix="mm-e2e-")
@@ -669,5 +675,8 @@ def missing_config_exits_1(mm, state, start):
     assert b"Missing required config" in r.stderr and r.stdout == b"", r
 
 
-print(f"\n{sum(ok for _, ok, _ in results)} passed, {sum(not ok for _, ok, _ in results)} failed")
-sys.exit(0 if all(ok for _, ok, _ in results) else 1)
+if __name__ == "__main__":
+    for fn in SCENARIOS:
+        run_scenario(fn)
+    print(f"\n{sum(ok for _, ok, _ in results)} passed, {sum(not ok for _, ok, _ in results)} failed")
+    sys.exit(0 if all(ok for _, ok, _ in results) else 1)
