@@ -8,3 +8,9 @@ build/
 # editor / OS noise
 .DS_Store
 *.swp
+
+# Python harness bytecode
+__pycache__/
+
+# agent workspace dirs
+.serena/
