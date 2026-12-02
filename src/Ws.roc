@@ -53,9 +53,9 @@ Ws :: [].{
 	# Handshake
 	# ---------------------------------------------------------------------
 
-	## The Upgrade request. The token also rides on the websocket as an
-	## `authentication_challenge`, exactly like the browser-style client in
-	## the reference (which cannot set headers on `new WebSocket`).
+	## The Upgrade request. No Authorization header: the token goes in the
+	## `authentication_challenge` frame after the upgrade, as with the
+	## reference's `new WebSocket` client (which cannot set headers).
 	handshake_request : { host : Str, port : U16, path : Str }, List(U8) -> Str
 	handshake_request = |ep, key_bytes| {
 		host_header = if ep.port == 80 ep.host else "${ep.host}:${ep.port.to_str()}"
