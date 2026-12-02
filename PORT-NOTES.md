@@ -178,3 +178,71 @@ Startup, RSS and CPU come from `tests/measure.py` against the local fake Matterm
 7. **A small regex or glob module.**
 8. **Effectful tests** (`expect!`, or tests that may run tasks). These would let a fake server live in-process, as `bun:test` does.
 9. **`roc test` summaries that don't print "passed" next to a compile error.**
+
+## Addendum: Tailscale identity authentication
+
+The optional `MATTERMOST_TSNET_*` feature was ported on 2026-12-02 against the TypeScript reference's locked contract. [docs/tailscale-auth.md](docs/tailscale-auth.md) records what is implemented and what is rejected, plus a deployment sketch. This section is the platform log.
+
+### Outcome
+
+| Part of the contract | Result |
+|---|---|
+| config contract (all seven variables) | implemented in full: `src/Tsnet.roc`, pure |
+| client auth (`LISTEN` + `ALLOW`) | implemented: child `tailscaled`, LocalAPI over `UnixSocket`, loopback listener behind `tailscale serve`, WhoIs on every request (`src/Tailnet.roc`, `src/Remote.roc`, `main.roc`) |
+| service auth (`EXPECT_MM_DEVICE`) | validated, then rejected at startup: "not supported on this platform" |
+
+### Re-verified platform capabilities (basic-cli 0.28.1)
+
+The brief assumed that basic-cli could not listen or speak HTTP over a Unix socket. That assumption was wrong, and the source shows it:
+
+- **TCP listening.** `Tcp.listen!(host, port, timeout)`, `Listener.accept!({ accept_timeout, io_timeout })` and `Listener.local_port!` exist in `Tcp.roc`. Port 0 is supported, and `local_port!` reports the chosen port. A probe app accepted a real TCP client.
+- **Unix sockets.** `UnixSocket.connect!` and `UnixSocket.listen!` exist in `UnixSocket.roc`. A probe spoke HTTP/1.0 over a Unix socket, and the server talks to the real tailscaled 1.104.5 LocalAPI this way.
+- **Child processes.** `Child.write_bytes!`, `read!(Duration)`, `poll!`, `pid`, `kill!` and `close!`, plus `Command.clear_envs`, `envs` and `timeout`, cover the child lifecycle.
+- **Files and signals.**
+  - `File.open_writer!(path, RequireNew, { create_permissions: OwnerOnly })` creates the 0600 key file.
+  - `Env.create_temp_dir_in!` creates the private `join-*` directory.
+  - `Signal.catch!` and `Signal.poll!` handle SIGINT and SIGTERM.
+
+### New walls and workarounds
+
+20. **`accept!` with `After(Duration.zero)` never accepts.** It returns `TcpErr(TimedOut)` even when a connection is already queued. A probe confirmed this: the zero wait timed out, and a 1 ms wait accepted the same pending connection. The loop uses a 1 ms minimum wait. This contrasts with `Child.read!(Duration.zero)`, which is documented to return a ready chunk.
+21. **`Path.set_permissions!` only accepts regular files.** Its doc says "on a regular-file target", so it cannot make the state directory 0700. I spawn `chmod 700 <dir>` instead.
+22. **`Child.kill!` cannot choose a signal.** The doc says only "ask the operating system to kill the child". For the reference's graceful SIGTERM, I spawn `kill -TERM <pid>` using `Child.pid`, poll for up to 3 s, then call `kill!`/`close!`.
+23. **Caught signals interrupt later effects until acknowledged.** After a caught signal, blocking effects return `Interrupted` until `Signal.poll!` acknowledges it. Cleanup therefore polls first; otherwise the `kill`/`sleep` cleanup steps would themselves be interrupted. `Signal.catch!` needs a `System.Unix` witness from `System.target!()`, and Windows has none. TSNET fails startup on Windows, which also has no Unix LocalAPI socket.
+24. **No TLS on raw streams. This is why service auth is rejected.**
+    - `Tcp` and `UnixSocket` have no TLS. `Http.send!` is request/response only, and `send_streaming!` gives a read-only body.
+    - `Http.SendOptions` is `{ max_redirects }` and nothing else: there is no proxy or transport hook.
+    - So `wss://` is impossible (wall 3), and REST cannot be routed through the child's `ts-dial` either.
+    - The contract requires an HTTPS Mattermost for `EXPECT_MM_DEVICE`. "Verify via WhoIs, then connect directly over `ws://`" would not bind the check to the connection, so it is not offered.
+25. **roc-mcp-sdk 0.0.3 `StreamableHttp` is a stub.** Its effectful functions crash with "not implemented in this release". The Streamable HTTP server is therefore hand-rolled in `src/Remote.roc`: HTTP/1.1 head parsing, Content-Length and chunked bodies (Serve's proxy forwards HTTP/2 bodies chunked), JSON responses, a GET event stream, and DELETE.
+26. **No concurrency for the HTTP server.**
+    - Each accepted request is served to completion inside the poll loop, one request per connection, with a 5 s I/O timeout.
+    - Event streams stay open in their session and are written synchronously, with a 2 s timeout; a stalled stream is dropped.
+    - Identity is checked per request, so a slow WhoIs or Mattermost call delays other remote callers, just as it already delayed stdio.
+27. **Type inference across tag-wrapped resources.** A session list holding `[NoStream, Open(Tcp.Connection)]` inside a tag in the loop state could not be inferred. Mapping it in two places gave "two different, incompatible map methods", and calling `write_bytes!` gave "type never resolved". Small annotated helpers (`RemoteSession`, `push_event!`, `session_views`, `attach_stream`) fixed both.
+28. **`Env.dict!` returns `OsStr` pairs.** Unknown-name detection needs every `MATTERMOST_TSNET_*` name, so the server reads `Env.dict!` and converts with `OsStr.display`. A non-UTF-8 name or value becomes lossy text and then fails validation, as an unknown name or an invalid value.
+29. **Real tailscale 1.104.5 refuses `serve reset` on a never-joined node.** It fails with `netMap is nil` (exit 1); LocalAPI `GET /localapi/v0/serve-config` returns `null` on the same node. The reference's "reset before up, any failure fatal" step would fail on a first start. Roc tolerates the failure only when LocalAPI reports no saved Serve config, and otherwise fails closed. This is not a Roc wall, but it was found by testing against the real binary.
+
+### Tests added
+
+- **`roc test src/main.roc`: 245 passed, 0 failed.** That is the original 116, unchanged, plus 129 new tests covering:
+  - the config table: every fail-fast case, unset vs. empty, unknown and mis-cased names, and key non-echo
+  - the ALLOW grammar and matching
+  - WhoIs decoding
+  - IP literals
+  - netmap resolution and service checks
+  - HTTP and LocalAPI framing
+  - Streamable HTTP routing accept/refuse with fake identities
+- **`python3 tests/e2e_tsnet.py`: 10 passed.** It runs the real binary with a fake `tailscaled` (LocalAPI over a Unix socket) and a fake `tailscale` CLI. It includes a byte-identical stdio comparison against the pre-feature build.
+- **`tests/mcp_sdk_http_client.py`** passes under the official MCP Python SDK 2.3.0 Streamable HTTP client.
+- **Mutation checks.**
+  - Dropping session ownership from `route` fails a pure test.
+  - Skipping ALLOW at runtime fails the e2e authentication scenario.
+
+### What Roc would need for full parity
+
+1. **TLS over `Tcp` and `UnixSocket` connections.** That means exposing the rustls already linked for `Http`. It unlocks `wss://`, and with it `EXPECT_MM_DEVICE` routed through the child's `ts-dial` the way the reference does it.
+2. **A proxy or custom-transport option for `Http.send!`**, so REST calls can use the same pinned tunnel.
+3. **Concurrency** (see the first list), so remote clients are not serialized behind each other and behind Mattermost calls.
+4. **A zero-wait `accept!` that returns a pending connection.**
+5. **Directory permissions in `Path.set_permissions!`, and a signal choice for `Child.kill!`.**

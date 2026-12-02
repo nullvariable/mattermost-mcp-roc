@@ -14,12 +14,13 @@ Requires Roc 0.1.0 (`roc version` → `Roc compiler version 0.1.0`). The platfor
 
 ```sh
 roc build src/main.roc --output=./mattermost-mcp-roc   # ~15s, 6.2 MB static binary
-roc test src/main.roc                                 # 116 pure tests
+roc test src/main.roc                                 # 245 pure tests
 python3 tests/e2e.py ./mattermost-mcp-roc             # 21 end-to-end scenarios (stdlib Python)
-scripts/check.sh                                      # all three
+python3 tests/e2e_tsnet.py ./mattermost-mcp-roc       # 10 Tailscale-auth scenarios (fake tailscaled)
+scripts/check.sh                                      # all four
 ```
 
-`roc test` runs the pure modules, including a fake-Mattermost simulator that drives the real websocket client state machine through the reference's seven client tests and the remaining resilience behaviours. `tests/e2e.py` runs the built binary against a fake Mattermost (REST plus an RFC 6455 websocket) over real sockets and stdio. `tests/mcp_sdk_client.py` checks interop with the official MCP Python SDK client; it needs `pip install mcp`, see the file header.
+`roc test` runs the pure modules, including a fake-Mattermost simulator that drives the real websocket client state machine through the reference's seven client tests and the remaining resilience behaviours. `tests/e2e.py` runs the built binary against a fake Mattermost (REST plus an RFC 6455 websocket) over real sockets and stdio. `tests/mcp_sdk_client.py` and `tests/mcp_sdk_http_client.py` check interop with the official MCP Python SDK's stdio and Streamable HTTP clients; they need `pip install mcp`, see the file headers.
 
 ## Run
 
@@ -34,6 +35,7 @@ The server is a stdio child of an MCP client and is configured entirely by envir
 | `MATTERMOST_PING_INTERVAL_MS` | `30000` | websocket keepalive interval; `0` disables |
 | `MATTERMOST_ALLOW_SYSTEM_EVENTS` | unset | `all`, or comma-separated `system_*` types to forward (default: drop all) |
 | `MATTERMOST_INBOUND_PREFIX` | unset | standing instruction prepended to every inbound post, blank-line separated |
+| `MATTERMOST_TSNET_*` | unset | optional Tailscale identity auth: `LISTEN` + `ALLOW` serve the same MCP to tailnet devices over HTTPS; `EXPECT_MM_DEVICE` is rejected on this platform. See [docs/tailscale-auth.md](docs/tailscale-auth.md) |
 
 The state dir may hold:
 - `.env`: `KEY=VALUE` lines. Real env vars win.
