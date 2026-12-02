@@ -32,6 +32,7 @@ import ClientTest
 import Typing
 import Mcp
 import Mm
+import Tsnet
 
 log! : Str => {}
 log! = |msg| {
