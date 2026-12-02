@@ -720,7 +720,8 @@ poll_remote! = |st, wait_ms|
 			var $more = Bool.True
 			var $handled = 0
 			while $more and $handled < 8 {
-				match r.listener.accept!({ accept_timeout: After(Duration.millis($wait)), io_timeout: Duration.seconds(5) }) {
+				# After(Duration.zero) times out even with a connection queued; 1 ms is the shortest wait that accepts
+				match r.listener.accept!({ accept_timeout: After(Duration.millis(if $wait == 0 1 else $wait)), io_timeout: Duration.seconds(5) }) {
 					Ok(conn) => {
 						$st = handle_remote!($st, conn.with_line_limit(16_384))
 						$wait = 0

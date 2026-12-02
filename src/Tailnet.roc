@@ -133,8 +133,19 @@ Tailnet :: [].{
 		if !$ready {
 			return Err("Child tailscaled LocalAPI did not become ready")
 		}
-		# clear persisted Serve/Funnel routes before `up` or exposing anything
-		cli!(node, ["serve", "reset"])?
+		# Clear persisted Serve/Funnel routes before `up` or exposing anything.
+		# tailscale 1.104.5 refuses `serve reset` on a node that has never
+		# joined ("netMap is nil"); that is accepted only when LocalAPI shows
+		# there is no saved Serve config to clear. Otherwise fail closed.
+		match cli!(node, ["serve", "reset"]) {
+			Ok({}) => {}
+			Err(msg) =>
+				match local_api!(node.socket, "/localapi/v0/serve-config") {
+					Ok(Null) => {}
+					Ok(Object([])) => {}
+					_ => return Err(msg)
+				}
+		}
 		key_dir = Env.create_temp_dir_in!(Path.utf8(node.state_dir), "join-") ? |_| "cannot create a private key directory"
 		joined = join!(node, cfg, key_dir)
 		_ = Path.delete_all!(key_dir)
