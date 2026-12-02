@@ -11,6 +11,10 @@ app [main!] {
 ## read), read the websocket (Tcp reads take a timeout), then advance the
 ## timers. The resilience logic is the pure Client state machine; this file
 ## executes its commands and runs the inbound pipeline and the MCP tools.
+##
+## With MATTERMOST_TSNET_LISTEN the same loop also accepts remote MCP clients
+## from a loopback listener that a child tailscaled's Serve proxies to; each
+## request is authenticated through WhoIs (see docs/tailscale-auth.md).
 
 import pf.Stdout
 import pf.Stderr
@@ -23,6 +27,9 @@ import pf.Duration
 import pf.Monotonic
 import pf.Random
 import pf.OsStr
+import pf.Signal
+import pf.Sleep
+import pf.System
 import J
 import Inbound
 import Access
@@ -34,6 +41,7 @@ import Mcp
 import Mm
 import Tsnet
 import Remote
+import Tailnet
 
 log! : Str => {}
 log! = |msg| {
@@ -87,6 +95,11 @@ load_config! = || {
 	if url.is_empty() or token.is_empty() or channel_id.is_empty() {
 		return Err("Missing required config. Set MATTERMOST_URL, MATTERMOST_BOT_TOKEN, and MATTERMOST_CHANNEL_ID in environment or in ${state_dir}/.env")
 	}
+	tsnet = Tsnet.parse_config(tsnet_env!(overlay), state_dir, channel_id)?
+	match tsnet {
+		Enabled(tc) if tc.expected_device != Off => return Err(service_auth_unsupported)
+		_ => {}
+	}
 	endpoint = match Ws.endpoint(url) {
 		Ok(ep) => ep
 		Err(TlsUnsupported) => return Err("MATTERMOST_URL ${url}: wss:// is not supported yet — the Roc ecosystem lacks a TLS client for raw sockets (basic-cli Tcp is plain TCP). Use an http:// Mattermost URL.")
@@ -113,8 +126,22 @@ load_config! = || {
 		inbound_prefix: env_lookup!(overlay, "MATTERMOST_INBOUND_PREFIX"),
 		last_seen_path: "${state_dir}/last-seen-${channel_id}.json",
 		dedup_dir: "/tmp/mm-channel-dedup-${channel_id}",
+		tsnet,
 	})
 }
+
+## Every defined MATTERMOST_TSNET_* variable: process env first, then names
+## only the state-dir .env defines (process wins). Empty values are kept so
+## the contract can tell explicitly-empty from unset.
+tsnet_env! : List((Str, Str)) => List((Str, Str))
+tsnet_env! = |overlay| {
+	process = Env.dict!().map(|(k, v)| (k.display(), v.display())).keep_if(|(k, _)| k.starts_with(Tsnet.prefix))
+	from_file = overlay.keep_if(|(k, _)| k.starts_with(Tsnet.prefix) and !process.any(|(p, _)| p == k))
+	process.concat(from_file)
+}
+
+service_auth_unsupported : Str
+service_auth_unsupported = "MATTERMOST_TSNET_EXPECT_MM_DEVICE is not supported on this platform (Roc/basic-cli): service authentication requires an HTTPS MATTERMOST_URL, and this port cannot open wss:// because basic-cli has no TLS for raw sockets. Refusing to start rather than connect to an unverified Mattermost. See docs/tailscale-auth.md."
 
 # ---------------------------------------------------------------------------
 # Entry point and poll loop
@@ -131,6 +158,56 @@ main! = |_args|
 
 run! = || {
 	cfg = load_config!()?
+	node = match cfg.tsnet {
+		Disabled => NoNode
+		Enabled(tc) => {
+			catch_signals!()?
+			Node(Tailnet.start!(tc) ? |e| "[tsnet] ${e}")
+		}
+	}
+	outcome = serve!(cfg, node)
+	match node {
+		Node(n) => {
+			# acknowledge a pending signal so cleanup effects are not interrupted
+			_ = Signal.poll!()
+			Tailnet.close!(n)
+		}
+		NoNode => {}
+	}
+	outcome
+}
+
+## Only with TSNET enabled: SIGINT/SIGTERM stop the loop so the child node
+## is terminated and the state lock released.
+catch_signals! = || {
+	unix = match System.target!().os() {
+		Linux(linux) => linux.unix()
+		MacOS(mac) => mac.unix()
+		Windows(_) => return Err("[tsnet] MATTERMOST_TSNET_* is not supported on Windows (it needs a Unix LocalAPI socket)")
+	}
+	Signal.catch!([Interrupt, Terminate(unix)]) ? |_| "[tsnet] cannot install signal handlers"
+	Ok({})
+}
+
+## Bind the loopback backend and publish it with `tailscale serve`. Runs
+## after Mattermost startup succeeded, as in the reference.
+start_remote! = |cfg, node|
+	match (cfg.tsnet, node) {
+		(Enabled(tc), Node(n)) =>
+			match tc.listen {
+				Port(https_port) => {
+					listener = Tcp.listen!("127.0.0.1", 0, Duration.seconds(5)) ? |_| "[tsnet] cannot bind the loopback MCP backend"
+					backend = listener.local_port!() ? |_| "[tsnet] cannot read the loopback backend port"
+					Tailnet.serve!(n, https_port, backend) ? |e| "[tsnet] ${e}"
+					log!("[tsnet] remote MCP served on tailnet HTTPS port ${https_port.to_str()} at /mcp")
+					Ok(Listening({ node: n, listener, allow: tc.allow, sessions: [] }))
+				}
+				Off => Ok(NoRemote)
+			}
+		_ => Ok(NoRemote)
+	}
+
+serve! = |cfg, node| {
 	mm = { url: cfg.url, token: cfg.token }
 	access = match Path.read_utf8!(Path.utf8("${cfg.state_dir}/access.json")) {
 		Ok(text) => Access.parse(text)
@@ -139,6 +216,7 @@ run! = || {
 	_ = Path.create_all!(Path.utf8(cfg.dedup_dir))
 	stdin = Cmd.new("cat").stdin(Inherit).stdout(Pipe).spawn!() ? |e| "cannot read stdin through cat: ${Str.inspect(e)}"
 	bot_user_id = Mm.get_bot_user_id!(mm)?
+	remote = start_remote!(cfg, node)?
 	seed = Random.seed_u64!() ?? 0x2545F4914F6CDD1D
 	client = Client.new({
 		token: cfg.token,
@@ -161,30 +239,50 @@ run! = || {
 		backfill_due: Bool.False,
 		stdin_buf: [],
 		start: Monotonic.now!(),
+		node,
+		remote,
+		stdin_open: Bool.True,
 	}
 	var $st = dispatch!(st0, Start)
 	var $running = Bool.True
+	var $child_died = Bool.False
 	while $running {
 		# 1. MCP requests from the client
 		wait = match $st.ws {
 			NoSocket => poll_ms * 2
 			Socket(_) => poll_ms
 		}
-		match stdin.read!(Duration.millis(wait)) {
-			Ok(Stdout(bytes)) => {
-				$st = read_lines!($st, bytes)
-			}
-			Ok(Stderr(_)) => {}
-			Err(CmdErr(IOErr(TimedOut))) => {}
-			Err(EndOfInput) => {
-				log!("stdin closed; exiting")
-				$running = Bool.False
-			}
-			Err(other) => {
-				log!("stdin read failed: ${Str.inspect(other)}; exiting")
-				$running = Bool.False
+		if $st.stdin_open {
+			match stdin.read!(Duration.millis(wait)) {
+				Ok(Stdout(bytes)) => {
+					$st = read_lines!($st, bytes)
+				}
+				Ok(Stderr(_)) => {}
+				Err(CmdErr(IOErr(TimedOut))) => {}
+				Err(EndOfInput) =>
+					match $st.remote {
+						# remote clients keep the bridge useful without a stdio client
+						Listening(_) => {
+							log!("stdin closed; still serving remote MCP clients")
+							$st = { ..$st, stdin_open: Bool.False }
+						}
+						NoRemote => {
+							log!("stdin closed; exiting")
+							$running = Bool.False
+						}
+					}
+				Err(Interrupted) => {
+					log!("interrupted; exiting")
+					$running = Bool.False
+				}
+				Err(other) => {
+					log!("stdin read failed: ${Str.inspect(other)}; exiting")
+					$running = Bool.False
+				}
 			}
 		}
+		# 1b. remote MCP clients; once stdin is closed the accept wait paces the loop
+		$st = poll_remote!($st, if $st.stdin_open 0 else wait)
 		# 2. websocket frames
 		$st = poll_ws!($st)
 		# 3. a backfill requested on (re)connect runs after one socket poll, so
@@ -200,8 +298,23 @@ run! = || {
 		for channel_id in due {
 			Mm.send_typing!($st.mm, $st.bot_user_id, channel_id)
 		}
+		# 5. tailnet supervision: never fall back to unauthenticated serving
+		match $st.node {
+			Node(n) => {
+				if !Tailnet.alive!(n) {
+					log!("[tsnet] child tailscaled exited; terminating bridge")
+					$child_died = Bool.True
+					$running = Bool.False
+				}
+				if !Signal.poll!().is_empty() {
+					log!("[tsnet] signal received; shutting down")
+					$running = Bool.False
+				}
+			}
+			NoNode => {}
+		}
 	}
-	Ok({})
+	if $child_died Err("[tsnet] child tailscaled exited unexpectedly") else Ok({})
 }
 
 now_ms! = |st| Monotonic.now!().since(st.start).to_millis()
@@ -462,9 +575,9 @@ inbound! = |st, post, sender_name| {
 	st1 = { ..st, typing }
 	match Inbound.parse_permission_verdict(post.message) {
 		# a verdict is consumed, not forwarded as chat
-		Ok(verdict) => emit!(Mcp.permission_notification(verdict))
+		Ok(verdict) => notify!(st1, Mcp.permission_notification(verdict))
 		Err(NoMatch) =>
-			emit!(Mcp.channel_notification({
+			notify!(st1, Mcp.channel_notification({
 				content: Inbound.apply_inbound_prefix(post.message, st.cfg.inbound_prefix),
 				channel_id: post.channel_id,
 				post_id: post.id,
@@ -473,8 +586,49 @@ inbound! = |st, post, sender_name| {
 				ts: Inbound.iso8601(post.create_at),
 			}))
 	}
-	st1
 }
+
+## Server-initiated messages go to stdio and to every open remote event
+## stream. A stream whose write fails or stalls (2 s) is dropped.
+notify! = |st, line| {
+	emit!(line)
+	match st.remote {
+		NoRemote => st
+		Listening(r) => { ..st, remote: Listening({ ..r, sessions: push_event!(r.sessions, Remote.sse_event(line).to_utf8()) }) }
+	}
+}
+
+RemoteSession : { id : Str, device_id : Str, stream : [NoStream, Open(Tcp.Connection)] }
+
+push_event! : List(RemoteSession), List(U8) => List(RemoteSession)
+push_event! = |sessions, event| {
+	var $out = []
+	for s in sessions {
+		next = match s.stream {
+			Open(conn) =>
+				match conn.write_bytes!(event) {
+					Ok({}) => s
+					Err(_) => { ..s, stream: NoStream }
+				}
+			NoStream => s
+		}
+		$out = $out.append(next)
+	}
+	$out
+}
+
+session_views : List(RemoteSession) -> List(Remote.Session)
+session_views = |sessions|
+	sessions.map(|s| {
+		has_stream = match s.stream {
+			Open(_) => Bool.True
+			NoStream => Bool.False
+		}
+		{ id: s.id, device_id: s.device_id, has_stream }
+	})
+
+attach_stream : List(RemoteSession), Str, Tcp.Connection -> List(RemoteSession)
+attach_stream = |sessions, sid, conn| sessions.map(|s| if s.id == sid { ..s, stream: Open(conn) } else s)
 
 # ---------------------------------------------------------------------------
 # MCP
@@ -501,17 +655,21 @@ read_lines! = |st, bytes| {
 	{ ..$st, stdin_buf: $buf }
 }
 
-handle_line! = |st, line|
-	match Mcp.parse_line(line) {
-		ParseError => {
-			emit!(Mcp.error(Null, -32700, "Parse error"))
-			st
-		}
-		InvalidRequest(id) => {
-			emit!(Mcp.error(id, -32600, "Invalid Request"))
-			st
-		}
-		Response => st
+handle_line! = |st, line| {
+	(st1, out) = respond!(st, Mcp.parse_line(line))
+	for msg in out {
+		emit!(msg)
+	}
+	st1
+}
+
+## One parsed JSON-RPC message -> the messages to send back. Shared by stdio
+## and the remote endpoint, so both see the same tools and instructions.
+respond! = |st, parsed|
+	match parsed {
+		ParseError => (st, [Mcp.error(Null, -32700, "Parse error")])
+		InvalidRequest(id) => (st, [Mcp.error(id, -32600, "Invalid Request")])
+		Response => (st, [])
 		Notification(method, params) => {
 			if method == "notifications/claude/channel/permission_request" {
 				match Mcp.permission_prompt(params) {
@@ -523,35 +681,228 @@ handle_line! = |st, line|
 					Err(BadParams) => log!("ignoring malformed permission_request")
 				}
 			}
-			st
+			(st, [])
 		}
 		Request(id, method, params) =>
 			match method {
-				"initialize" => {
-					emit!(Mcp.result(id, Mcp.initialize_result(params)))
-					st
-				}
-				"ping" => {
-					emit!(Mcp.result(id, J.obj([])))
-					st
-				}
-				"tools/list" => {
-					emit!(Mcp.result(id, Mcp.tools_list))
-					st
-				}
+				"initialize" => (st, [Mcp.result(id, Mcp.initialize_result(params))])
+				"ping" => (st, [Mcp.result(id, J.obj([]))])
+				"tools/list" => (st, [Mcp.result(id, Mcp.tools_list)])
 				"tools/call" => {
 					(st1, outcome) = call_tool!(st, params)
 					match outcome {
-						Ok(res) => emit!(Mcp.result(id, res))
-						Err(msg) => emit!(Mcp.error(id, -32603, msg))
+						Ok(res) => (st1, [Mcp.result(id, res)])
+						Err(msg) => (st1, [Mcp.error(id, -32603, msg)])
 					}
-					st1
 				}
+				_ => (st, [Mcp.error(id, -32601, "Method not found")])
+			}
+	}
+
+# ---------------------------------------------------------------------------
+# Remote MCP (MATTERMOST_TSNET_LISTEN): loopback backend behind tailscale serve
+# ---------------------------------------------------------------------------
+
+## Accept up to 8 queued connections; each is handled to completion (one
+## request per connection, `Connection: close`), except event streams,
+## which stay open in their session.
+poll_remote! = |st, wait_ms|
+	match st.remote {
+		NoRemote => {
+			if wait_ms > 0 {
+				_ = Sleep.millis!(wait_ms)
+			}
+			st
+		}
+		Listening(r) => {
+			var $st = st
+			var $wait = wait_ms
+			var $more = Bool.True
+			var $handled = 0
+			while $more and $handled < 8 {
+				match r.listener.accept!({ accept_timeout: After(Duration.millis($wait)), io_timeout: Duration.seconds(5) }) {
+					Ok(conn) => {
+						$st = handle_remote!($st, conn.with_line_limit(16_384))
+						$wait = 0
+						$handled = $handled + 1
+					}
+					Err(_) => {
+						$more = Bool.False
+					}
+				}
+			}
+			$st
+		}
+	}
+
+reply! = |conn, res| {
+	_ = conn.write_bytes!(Remote.encode_response(res))
+	{}
+}
+
+handle_remote! = |st, conn|
+	match st.remote {
+		NoRemote => st
+		Listening(r) =>
+			match read_head!(conn) {
+				Err(_) => {
+					reply!(conn, Remote.text_response(400, "Bad Request"))
+					st
+				}
+				Ok(head) => {
+					auth = authenticate!(r, head.headers)
+					match Remote.route(head, auth, session_views(r.sessions)) {
+						Refuse(res) => {
+							reply!(conn, res)
+							st
+						}
+						NewSession =>
+							match auth {
+								Identified(identity) => remote_post!(st, conn, head, Fresh(identity.id))
+								Denied => st
+							}
+						Post(sid) => remote_post!(st, conn, head, Existing(sid))
+						OpenStream(sid) =>
+							match conn.write_bytes!(Remote.stream_head.to_utf8()) {
+								Ok({}) => {
+									stream = conn.with_timeout(Duration.seconds(2))
+									{ ..st, remote: Listening({ ..r, sessions: attach_stream(r.sessions, sid, stream) }) }
+								}
+								Err(_) => st
+							}
+						CloseSession(sid) => {
+							reply!(conn, Remote.text_response(200, ""))
+							{ ..st, remote: Listening({ ..r, sessions: r.sessions.keep_if(|s| s.id != sid) }) }
+						}
+					}
+				}
+			}
+	}
+
+## Serve overwrites X-Forwarded-For with the caller's tailnet address; it
+## is looked up through this node's own WhoIs on every request. Any failure
+## denies, even for `*`, and the log line carries no details.
+authenticate! = |r, headers| {
+	identity = match Tsnet.source_address(headers) {
+		Ok(ip) =>
+			match Tailnet.whois!(r.node.socket, ip) {
+				Ok(i) if Tsnet.allowed(i, r.allow) => Ok(i)
+				_ => Err(Denied)
+			}
+		Err(_) => Err(Denied)
+	}
+	match identity {
+		Ok(i) => Identified(i)
+		Err(_) => {
+			log!("[tsnet] inbound denied: unknown or disallowed tailnet identity")
+			Denied
+		}
+	}
+}
+
+remote_post! = |st, conn, head, session| {
+	body = match read_body!(conn, head.headers) {
+		Ok(text) => text
+		Err(TooLarge) => {
+			reply!(conn, Remote.text_response(413, "Payload Too Large"))
+			return st
+		}
+		Err(_) => {
+			reply!(conn, Remote.text_response(400, "Bad Request"))
+			return st
+		}
+	}
+	kind = match session {
+		Fresh(_) => Fresh
+		Existing(_) => Existing
+	}
+	match Remote.plan_post(head, body, kind) {
+		Reject(res) => {
+			reply!(conn, res)
+			st
+		}
+		Initialize(id, params) =>
+			match (session, Random.seed_u64!(), Random.seed_u64!()) {
+				(Fresh(device_id), Ok(hi), Ok(lo)) =>
+					match st.remote {
+						Listening(r) => {
+							sid = Remote.session_id(hi, lo)
+							reply!(conn, { status: 200, headers: [("Content-Type", "application/json"), ("Mcp-Session-Id", sid)], body: Mcp.result(id, Mcp.initialize_result(params)) })
+							{ ..st, remote: Listening({ ..r, sessions: r.sessions.append({ id: sid, device_id, stream: NoStream }) }) }
+						}
+						NoRemote => st
+					}
 				_ => {
-					emit!(Mcp.error(id, -32601, "Method not found"))
+					reply!(conn, Remote.text_response(500, "Internal Server Error"))
 					st
 				}
 			}
+		Dispatch(msg) => {
+			(st1, out) = respond!(st, msg)
+			match out.first() {
+				Ok(line) => reply!(conn, Remote.json_response(200, line))
+				Err(_) => reply!(conn, { status: 202, headers: [], body: "" })
+			}
+			st1
+		}
+	}
+}
+
+read_head! = |conn| {
+	request_line = conn.read_line!() ? |_| BadRequest
+	start = Remote.parse_request_line(request_line)?
+	var $headers = []
+	var $done = Bool.False
+	while !$done {
+		line = conn.read_line!() ? |_| BadRequest
+		if line.trim_end().is_empty() {
+			$done = Bool.True
+		} else {
+			if $headers.len() >= Remote.max_header_lines {
+				return Err(BadRequest)
+			}
+			$headers = $headers.append(Remote.parse_header_line(line)?)
+		}
+	}
+	Ok({ method: start.method, target: start.target, headers: $headers })
+}
+
+## Content-Length or chunked (Serve's proxy forwards HTTP/2 bodies chunked).
+read_body! = |conn, headers|
+	match Remote.body_framing(headers) {
+		NoBody => Ok("")
+		Invalid => Err(BadRequest)
+		Length(n) =>
+			if n > Remote.max_body {
+				Err(TooLarge)
+			} else if n == 0 {
+				Ok("")
+			} else {
+				conn.read_exactly!(n).map_ok(Str.from_utf8_lossy).map_err(|_| BadRequest)
+			}
+		Chunked => {
+			var $body = []
+			var $done = Bool.False
+			while !$done {
+				size_line = conn.read_line!() ? |_| BadRequest
+				size = Remote.parse_chunk_size(size_line) ? |_| BadRequest
+				if size == 0 {
+					var $trailer = conn.read_line!() ? |_| BadRequest
+					while !$trailer.trim_end().is_empty() {
+						$trailer = conn.read_line!() ? |_| BadRequest
+					}
+					$done = Bool.True
+				} else {
+					if $body.len() + size > Remote.max_body {
+						return Err(TooLarge)
+					}
+					chunk = conn.read_exactly!(size) ? |_| BadRequest
+					_ = conn.read_line!() ? |_| BadRequest
+					$body = $body.concat(chunk)
+				}
+			}
+			Ok(Str.from_utf8_lossy($body))
+		}
 	}
 
 ok_text = |text| Ok(Mcp.text_result(text, Bool.False))
