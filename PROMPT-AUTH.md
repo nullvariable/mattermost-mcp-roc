@@ -1,0 +1,11 @@
+You are adding the optional Tailscale identity authentication feature to the Roc port of janus's mattermost-channel MCP server, in this repo (/home/nullvariable/projects/mattermost-mcp-roc). Your brief is docs/TAILSCALE-AUTH.md: read it fully first, then read the LOCKED contract at /home/nullvariable/projects/janus-public/docs/tailscale-auth.md and the TS implementation on that branch (mattermost-channel/tailscale-auth.ts, tailscale-runtime.ts, tests) — all READ-ONLY. Your own PORT-NOTES.md documents the platform walls; re-verify capabilities against the current basic-cli instead of assuming.
+
+Key points:
+- Implement the full MATTERMOST_TSNET_* config contract with the reference's exact semantics (trimmed; unset vs empty differ; unknown names fail; nonempty config must enable a half; errors never echo the auth key; ALLOW grammar per contract).
+- Client auth (LISTEN): requires an inbound listener. If basic-cli cannot listen, REJECT LISTEN at startup with a clear error (never silently ignore). Document the platform evidence.
+- Service auth (EXPECT_MM_DEVICE): attempt via a child tailscaled (same userspace flags as the TS reference documents) + spawned `tailscale --socket=... whois --json` for identity + the normal HTTPS Mattermost connection; document the trust-model difference (identity verified via the child, traffic not routed through it). If infeasible, the documented-infeasibility outcome is acceptable success — the gap analysis is the deliverable.
+- roc test src/main.roc stays green (existing tests untouched) plus new tests: config validation table, ALLOW parser, accept/refuse with fakes for whatever you implement.
+- Docs: docs/tailscale-auth.md (what Roc implements, what it rejects and why, deployment sketch) and a PORT-NOTES.md addendum with every new wall and platform evidence.
+- Work only in this repo; /home/nullvariable/projects/janus-public and ~/projects/janus are read-only. No real keys/hosts (tskey-auth-PLACEHOLDER fixtures only). Commit as you go on main; do NOT push. Run the tests yourself and report real output — remember: check exit codes, since roc test can print "passed" next to compile errors.
+
+Finish with a printed summary: test results, which contract halves are implemented vs rejected (with platform evidence), and honest gaps.
